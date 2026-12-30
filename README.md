@@ -1,6 +1,6 @@
 # Weibull Warranty Forecasting Tool
 
-An automated Excel & VBA reliability engineering tool for forecasting long-term field failures (up to 7-year / 84-month horizons) using **Nevada Chart cohort matrices** and **2-Parameter / Mixed Weibull modeling**.
+An automated Excel & VBA reliability engineering tool for forecasting long-term field failures using **Nevada Chart cohort matrices** and **2-Parameter / Mixed Weibull modeling**.
 
 ## Key Features
 * **Nevada Chart Cohort Modeling:** Organizes production batches and field-failure counts over time to handle right-censored warranty data.
