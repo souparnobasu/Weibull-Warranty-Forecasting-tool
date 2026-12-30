@@ -1,0 +1,948 @@
+Option Explicit
+
+' ==============================================================================
+' DYNAMIC 2-STEP MIXED WEIBULL NEVADA CHART & FORECAST GENERATOR
+' Supports ANY number of actions k >= 0 (creates k+1 windows & weights p1..pk+1)
+'   Macro 1: Setup_Action_Months       -> Step 1 GO Button
+'   Macro 2: Build_Mixed_Weibull_Model -> Step 2 GO Button
+' ==============================================================================
+
+Public Sub Setup_Action_Months()
+    Dim wsCP As Worksheet
+    Dim startDt As Date, endDt As Date
+    Dim nMonths As Long, nActions As Long, i As Long, r As Long, col As Long
+
+    On Error GoTo ErrHandler
+    Set wsCP = ThisWorkbook.Worksheets("Control Panel")
+
+    If Not IsDate(wsCP.Range("C6").Value) Or Not IsDate(wsCP.Range("C7").Value) Then
+        MsgBox "Please enter valid dates in Starting Month (C6) and Ending Month (C7).", vbExclamation, "Step 1 Input Error"
+        Exit Sub
+    End If
+
+    startDt = DateSerial(Year(wsCP.Range("C6").Value), Month(wsCP.Range("C6").Value), 1)
+    endDt = DateSerial(Year(wsCP.Range("C7").Value), Month(wsCP.Range("C7").Value), 1)
+    nMonths = DateDiff("m", startDt, endDt) + 1
+
+    If nMonths < 3 Then
+        MsgBox "Ending Month must be at least 2 months after Starting Month (minimum 3 cohorts).", vbExclamation, "Invalid Cohort Range"
+        Exit Sub
+    End If
+
+    If Not IsNumeric(wsCP.Range("C9").Value) Or CLng(wsCP.Range("C9").Value) < 12 Or CLng(wsCP.Range("C9").Value) > 120 Then
+        MsgBox "Total Prediction Months (C9) must be between 12 and 120.", vbExclamation, "Invalid Prediction Horizon"
+        Exit Sub
+    End If
+
+    If Not IsNumeric(wsCP.Range("C10").Value) Or CLng(wsCP.Range("C10").Value) < 0 Or CLng(wsCP.Range("C10").Value) > 10 Then
+        MsgBox "Number of Actions (C10) must be between 0 and 10.", vbExclamation, "Invalid Action Count"
+        Exit Sub
+    End If
+    nActions = CLng(wsCP.Range("C10").Value)
+
+    If nActions > nMonths - 2 Then
+        MsgBox "Too many actions for a " & nMonths & "-month cohort range (maximum " & (nMonths - 2) & " actions).", vbExclamation, "Too Many Actions"
+        Exit Sub
+    End If
+
+    Application.ScreenUpdating = False
+
+    wsCP.Range("B17:E40").Clear
+    wsCP.Range("B17:E40").Borders.LineStyle = xlNone
+
+    If nActions = 0 Then
+        wsCP.Range("B17:E17").Merge
+        wsCP.Range("B17").Value = "0 actions selected -> Single cohort window (1 mixing weight p1). Click 'GO (Step 2)' to build the Nevada Chart."
+        wsCP.Range("B17").Font.Italic = True
+        wsCP.Range("B17").Interior.Color = RGB(241, 245, 249)
+        ApplyBorder wsCP.Range("B17:E17")
+    Else
+        For i = 1 To nActions
+            r = 16 + i
+            wsCP.Rows(r).RowHeight = 22
+            wsCP.Cells(r, 2).Value = "Action " & i & " Month"
+            wsCP.Cells(r, 2).Font.Bold = True
+
+            With wsCP.Cells(r, 3)
+                .Value = ""
+                .NumberFormat = "mmm-yy"
+                .Interior.Color = RGB(235, 245, 255)
+                .Font.Bold = True: .Font.Size = 11: .Font.Color = RGB(15, 76, 129)
+                .HorizontalAlignment = xlCenter
+            End With
+
+            wsCP.Cells(r, 4).Value = "mmm-yy": wsCP.Cells(r, 4).HorizontalAlignment = xlCenter
+            If i = 1 Then
+                wsCP.Cells(r, 5).Value = "Enter month strictly after " & Format(startDt, "mmm-yy") & " and before " & Format(endDt, "mmm-yy")
+            Else
+                wsCP.Cells(r, 5).Value = "Enter month strictly after Action " & (i - 1) & " Month and before " & Format(endDt, "mmm-yy")
+            End If
+
+            For col = 2 To 5: ApplyBorder wsCP.Cells(r, col): Next col
+        Next i
+    End If
+
+    Application.ScreenUpdating = True
+
+    If nActions > 0 Then
+        wsCP.Range("C17").Select
+        MsgBox nActions & " action month row(s) created below (C17:C" & (16 + nActions) & ")." & vbCrLf & vbCrLf & _
+               "Enter the action month(s), then click 'GO (Step 2)' to generate the Nevada Chart.", vbInformation, "Step 1 Complete"
+    Else
+        MsgBox "Ready for 0 actions (1 window). Click 'GO (Step 2)' to generate the Nevada Chart.", vbInformation, "Step 1 Complete"
+    End If
+    Exit Sub
+
+ErrHandler:
+    Application.ScreenUpdating = True
+    MsgBox "Error " & Err.Number & ": " & Err.Description, vbCritical, "Step 1 Failed"
+End Sub
+
+' ==============================================================================
+' STEP 2 GO BUTTON: BUILD NEVADA CHART & ALL LINKED MIXED WEIBULL TABS
+' ==============================================================================
+Public Sub Build_Mixed_Weibull_Model()
+    Dim wsCP As Worksheet
+    Dim startDt As Date, endDt As Date
+    Dim nMonths As Long, maxMIS As Long, nActions As Long, nWin As Long
+    Dim actDts() As Date, actIdx() As Long
+    Dim i As Long, resp As VbMsgBoxResult
+    Dim actSummary As String
+
+    On Error GoTo ErrHandler
+    Set wsCP = ThisWorkbook.Worksheets("Control Panel")
+
+    startDt = DateSerial(Year(wsCP.Range("C6").Value), Month(wsCP.Range("C6").Value), 1)
+    endDt = DateSerial(Year(wsCP.Range("C7").Value), Month(wsCP.Range("C7").Value), 1)
+    nMonths = DateDiff("m", startDt, endDt) + 1
+    maxMIS = CLng(wsCP.Range("C9").Value)
+    nActions = CLng(wsCP.Range("C10").Value)
+    nWin = nActions + 1
+
+    If nActions > 0 Then
+        ReDim actDts(1 To nActions)
+        ReDim actIdx(1 To nActions)
+        actSummary = ""
+        For i = 1 To nActions
+            If Not IsDate(wsCP.Cells(16 + i, 3).Value) Then
+                MsgBox "Please enter a valid date for Action " & i & " Month in cell C" & (16 + i) & ".", vbExclamation, "Missing Action Month"
+                wsCP.Cells(16 + i, 3).Select
+                Exit Sub
+            End If
+            actDts(i) = DateSerial(Year(wsCP.Cells(16 + i, 3).Value), Month(wsCP.Cells(16 + i, 3).Value), 1)
+            actIdx(i) = DateDiff("m", startDt, actDts(i))
+
+            If actIdx(i) < 1 Or actIdx(i) > nMonths - 2 Then
+                MsgBox "Action " & i & " Month (" & Format(actDts(i), "mmm-yy") & ") must be strictly after " & Format(startDt, "mmm-yy") & " and strictly before " & Format(endDt, "mmm-yy") & ".", vbExclamation, "Action Date Out of Range"
+                wsCP.Cells(16 + i, 3).Select
+                Exit Sub
+            End If
+            If i > 1 Then
+                If actIdx(i) <= actIdx(i - 1) Then
+                    MsgBox "Action " & i & " Month must be strictly after Action " & (i - 1) & " Month (enter in chronological order).", vbExclamation, "Invalid Action Order"
+                    wsCP.Cells(16 + i, 3).Select
+                    Exit Sub
+                End If
+            End If
+            If actSummary <> "" Then actSummary = actSummary & ", "
+            actSummary = actSummary & Format(actDts(i), "mmm-yy")
+        Next i
+    Else
+        ReDim actDts(0 To 0)
+        ReDim actIdx(0 To 0)
+        actSummary = "None (1 window)"
+    End If
+
+    If SheetExists("Input Nevada Chart (Actuals)") Then
+        resp = MsgBox("Rebuild all sheets for:" & vbCrLf & _
+                      "  - Cohort Range: " & Format(startDt, "mmm-yy") & " to " & Format(endDt, "mmm-yy") & " (" & nMonths & " months)" & vbCrLf & _
+                      "  - Actions (" & nActions & "): " & actSummary & "  ->  " & nWin & " Mixing Weights (p1..p" & nWin & ")" & vbCrLf & _
+                      "  - Forecast Horizon: " & maxMIS & " MIS" & vbCrLf & vbCrLf & _
+                      "Proceed and rebuild?", vbQuestion + vbYesNo, "Confirm Rebuild")
+        If resp = vbNo Then Exit Sub
+    End If
+
+    Dim rMaxMIS As Long, rTotProd As Long, rSec2 As Long, rSec3 As Long, rWinStart As Long
+    rMaxMIS = 11 + nWin
+    rTotProd = 12 + nWin
+    rSec2 = rTotProd + 2
+    rSec3 = rSec2 + 7
+    rWinStart = rSec3 + 2
+
+    Application.ScreenUpdating = False
+    Application.Calculation = xlCalculationManual
+    Application.DisplayAlerts = False
+
+    ' --- CRITICAL: Delete old sheets and create all 6 blank sheets UPFRONT ---
+    ' --- Prevents Excel from turning cross-sheet references into #REF!   ---
+    Dim sNames As Variant, sName As Variant
+    sNames = Array("Input Nevada Chart (Actuals)", "Summary", "Mixed Weibull Derivation", _
+                   "Nevada Forecast (Monthly)", "Monthly Forecast Summary", "Mixed Weibull Curve")
+    For Each sName In sNames
+        If SheetExists(CStr(sName)) Then ThisWorkbook.Worksheets(CStr(sName)).Delete
+    Next sName
+    For Each sName In sNames
+        Dim wsNew As Worksheet
+        Set wsNew = ThisWorkbook.Worksheets.Add(After:=ThisWorkbook.Worksheets(ThisWorkbook.Worksheets.Count))
+        wsNew.Name = CStr(sName)
+        wsNew.Cells.Font.Name = "Calibri"
+        wsNew.Cells.Font.Size = 10
+    Next sName
+
+    ' --- Populate all 6 sheets now that every sheet name exists ---
+    Dim objRow As Long, paramStartRow As Long
+    Build_Input_Sheet startDt, nMonths, nActions, actIdx, actDts
+    Build_Derivation_Sheet startDt, nMonths, nActions, nWin, actIdx, actDts, objRow, paramStartRow
+    Build_Nevada_Forecast_Sheet startDt, nMonths, nActions, nWin, actIdx, actDts, maxMIS, rMaxMIS
+    Build_Monthly_Summary_Sheet nMonths, maxMIS, rTotProd
+    Build_Weibull_Curve_Sheet nActions, nWin, actDts, maxMIS, rTotProd, rWinStart
+    Build_Summary_Sheet startDt, endDt, nMonths, nActions, nWin, actIdx, actDts, maxMIS, objRow, paramStartRow, rMaxMIS, rTotProd, rSec2, rSec3, rWinStart
+
+    Application.DisplayAlerts = True
+    Application.Calculation = xlCalculationAutomatic
+    Application.CalculateFullRebuild
+    Application.ScreenUpdating = True
+
+    ThisWorkbook.Worksheets("Input Nevada Chart (Actuals)").Activate
+    ThisWorkbook.Worksheets("Input Nevada Chart (Actuals)").Range("B5").Select
+
+    MsgBox "All 6 sheets built cleanly for " & Format(startDt, "mmm-yy") & " to " & Format(endDt, "mmm-yy") & " (" & nWin & " windows: p1..p" & nWin & ")." & vbCrLf & vbCrLf & _
+           "Next Steps:" & vbCrLf & _
+           "1. Enter Production Quantities in Row 5 (blue cells)." & vbCrLf & _
+           "2. Enter Actual Failure Counts in the green Nevada Chart triangle." & vbCrLf & _
+           "3. Go to 'Mixed Weibull Derivation' and run Solver on cell D" & objRow & ".", vbInformation, "Nevada Chart Ready"
+    Exit Sub
+
+ErrHandler:
+    Application.DisplayAlerts = True
+    Application.Calculation = xlCalculationAutomatic
+    Application.ScreenUpdating = True
+    MsgBox "Error " & Err.Number & ": " & Err.Description, vbCritical, "Build Failed"
+End Sub
+
+' ==============================================================================
+' SHEET 1: Input Nevada Chart (Actuals)
+' ==============================================================================
+Private Sub Build_Input_Sheet(startDt As Date, nMonths As Long, nActions As Long, actIdx() As Long, actDts() As Date)
+    Dim ws As Worksheet
+    Dim c As Long, r As Long, col As Long, rowEx As Long, w As Long
+    Dim totCol As Long, lastCohortCol As String, totRow As Long
+
+    Set ws = ThisWorkbook.Worksheets("Input Nevada Chart (Actuals)")
+    totCol = nMonths + 2
+    lastCohortCol = ColLtr(nMonths + 1)
+
+    StyleBanner ws, totCol, _
+        "INPUT NEVADA CHART - ACTUAL FAILURE QUANTITY (" & UCase(Format(startDt, "mmm-yy")) & " TO " & UCase(Format(DateAdd("m", nMonths - 1, startDt), "mmm-yy")) & ")", _
+        "Enter Production Qty (Row 5, blue) and Actual Failures (green triangle). All Mixed Weibull sheets update automatically."
+
+    ws.Cells(4, 1).Value = "Action Window ->": ws.Cells(4, 1).Font.Bold = True: ws.Cells(4, 1).HorizontalAlignment = xlRight
+    ws.Cells(5, 1).Value = "Production Qty ->": ws.Cells(5, 1).Font.Bold = True: ws.Cells(5, 1).HorizontalAlignment = xlRight
+    ws.Cells(6, 1).Value = "Failure Month / Prod Month": StyleHeader ws.Cells(6, 1)
+
+    For c = 0 To nMonths - 1
+        col = 2 + c
+        w = GetWinIdx(c, actIdx, nActions)
+        With ws.Cells(4, col)
+            .Value = GetWinShortLabel(w, nActions, actDts)
+            .Interior.Color = GetWinColor(w)
+            .Font.Bold = True: .Font.Size = 9: .Font.Color = RGB(30, 58, 95)
+            .HorizontalAlignment = xlCenter: ApplyBorder ws.Cells(4, col)
+        End With
+
+        With ws.Cells(5, col)
+            .Value = "": .Interior.Color = RGB(235, 245, 255)
+            .Font.Bold = True: .Font.Color = RGB(15, 76, 129)
+            .NumberFormat = "#,##0": .HorizontalAlignment = xlRight
+            ApplyBorder ws.Cells(5, col)
+        End With
+
+        With ws.Cells(6, col)
+            .Value = DateAdd("m", c, startDt): .NumberFormat = "mmm-yy"
+            StyleHeader ws.Cells(6, col)
+        End With
+    Next c
+
+    With ws.Cells(5, totCol)
+        .Formula = "=SUM(B5:" & lastCohortCol & "5)": .NumberFormat = "#,##0": StyleTotalCell ws.Cells(5, totCol)
+    End With
+    ws.Cells(6, totCol).Value = "Monthly Total": StyleHeader ws.Cells(6, totCol)
+
+    For r = 0 To nMonths - 1
+        rowEx = 7 + r
+        With ws.Cells(rowEx, 1)
+            .Value = DateAdd("m", r, startDt): .NumberFormat = "mmm-yy"
+            .Font.Bold = True: .HorizontalAlignment = xlCenter: ApplyBorder ws.Cells(rowEx, 1)
+        End With
+        For c = 0 To nMonths - 1
+            col = 2 + c
+            With ws.Cells(rowEx, col)
+                ApplyBorder ws.Cells(rowEx, col)
+                If c <= r Then
+                    .Interior.Color = RGB(230, 244, 234): .Font.Color = RGB(20, 83, 45)
+                    .NumberFormat = "#,##0": .HorizontalAlignment = xlRight
+                Else
+                    .Interior.Color = RGB(241, 245, 249)
+                End If
+            End With
+        Next c
+        With ws.Cells(rowEx, totCol)
+            .Formula = "=SUM(B" & rowEx & ":" & lastCohortCol & rowEx & ")"
+            .Font.Bold = True: .NumberFormat = "#,##0"
+            .Interior.Color = RGB(248, 250, 252): ApplyBorder ws.Cells(rowEx, totCol)
+        End With
+    Next r
+
+    totRow = 7 + nMonths
+    ws.Cells(totRow, 1).Value = "Cohort Total Actuals": StyleTotalCell ws.Cells(totRow, 1)
+    For c = 0 To nMonths - 1
+        col = 2 + c
+        ws.Cells(totRow, col).Formula = "=SUM(" & ColLtr(col) & "7:" & ColLtr(col) & (totRow - 1) & ")"
+        ws.Cells(totRow, col).NumberFormat = "#,##0": StyleTotalCell ws.Cells(totRow, col)
+    Next c
+    ws.Cells(totRow, totCol).Formula = "=SUM(" & ColLtr(totCol) & "7:" & ColLtr(totCol) & (totRow - 1) & ")"
+    ws.Cells(totRow, totCol).NumberFormat = "#,##0": StyleTotalCell ws.Cells(totRow, totCol)
+
+    ws.Columns(1).ColumnWidth = 24
+    For col = 2 To totCol: ws.Columns(col).ColumnWidth = 14: Next col
+    FreezeAt ws, "B7"
+End Sub
+
+' ==============================================================================
+' SHEET 2: Mixed Weibull Derivation
+' ==============================================================================
+Private Sub Build_Derivation_Sheet(startDt As Date, nMonths As Long, nActions As Long, nWin As Long, _
+                                   actIdx() As Long, actDts() As Date, ByRef objRow As Long, ByRef paramStartRow As Long)
+    Dim ws As Worksheet
+    Dim hdrs As Variant, i As Long, w As Long, cStart As Long, cEnd As Long, maxM As Long, mis As Long
+    Dim rCur As Long, c As Long, firstValidC As Long, lastValidC As Long
+    Dim failFormula As String, expFormula As String, wName As String, pRef As String
+    Dim fitStart() As Long, fitEnd() As Long, wNames() As String
+    Dim rGof As Long, rr As Long, totalVars As Long
+
+    ReDim fitStart(1 To nWin)
+    ReDim fitEnd(1 To nWin)
+    ReDim wNames(1 To nWin)
+
+    Set ws = ThisWorkbook.Worksheets("Mixed Weibull Derivation")
+    StyleBanner ws, 13, _
+        "MIXED WEIBULL PARAMETER DERIVATION (" & nWin & " WINDOWS: p1..p" & nWin & " | SOLVER READY)", _
+        "100% Live Formulas linked to 'Input Nevada Chart (Actuals)' | Arbitrary initial Beta1, Eta1, Beta2, Eta2 & p1..p" & nWin & " pre-filled below"
+
+    hdrs = Array("Action Window", "MIS (t)", "Diagonal Failures", "Exposed Units", _
+                 "Empirical Inc FR" & vbLf & "h(t) = Fail / Exp", "Empirical Cum F(t)" & vbLf & "Sum h(k)", _
+                 "Subpop 1 CDF" & vbLf & "F1(t; Beta1, Eta1)", "Subpop 2 CDF" & vbLf & "F2(t; Beta2, Eta2)", _
+                 "Mixed Weibull CDF" & vbLf & "p*F1 + (1-p)*F2", "Residual" & vbLf & "(Emp - Pred)", _
+                 "Squared Error" & vbLf & "e^2", "Mean Dev^2" & vbLf & "(SST)", "Mixing Weight" & vbLf & "(p)")
+    For i = 0 To UBound(hdrs): ws.Cells(4, i + 1).Value = hdrs(i): StyleHeader ws.Cells(4, i + 1): Next i
+    ws.Rows(4).RowHeight = 32
+
+    rCur = 5
+    For w = 1 To nWin
+        If w = 1 Then cStart = 0 Else cStart = actIdx(w - 1)
+        If w = nWin Then cEnd = nMonths - 1 Else cEnd = actIdx(w) - 1
+        wName = GetWinFullLabel(w, nActions, startDt, cStart, cEnd, actDts)
+        wNames(w) = wName
+        pRef = "Summary!$C$" & (10 + w)
+        maxM = nMonths - 1 - cStart
+        fitStart(w) = rCur + 1
+        fitEnd(w) = rCur + maxM
+
+        For mis = 0 To maxM
+            failFormula = ""
+            firstValidC = -1: lastValidC = -1
+            For c = cStart To cEnd
+                If c + mis < nMonths Then
+                    If firstValidC = -1 Then firstValidC = c
+                    lastValidC = c
+                    If failFormula <> "" Then failFormula = failFormula & ","
+                    failFormula = failFormula & "'Input Nevada Chart (Actuals)'!" & ColLtr(2 + c) & (7 + c + mis)
+                End If
+            Next c
+            failFormula = "=SUM(" & failFormula & ")"
+            If firstValidC = lastValidC Then
+                expFormula = "='Input Nevada Chart (Actuals)'!" & ColLtr(2 + firstValidC) & "$5"
+            Else
+                expFormula = "=SUM('Input Nevada Chart (Actuals)'!" & ColLtr(2 + firstValidC) & "$5:" & ColLtr(2 + lastValidC) & "$5)"
+            End If
+
+            ws.Cells(rCur, 1).Value = wName
+            ws.Cells(rCur, 1).Interior.Color = GetWinColor(w)
+            ws.Cells(rCur, 1).Font.Bold = True: ws.Cells(rCur, 1).Font.Color = RGB(30, 58, 95)
+            ws.Cells(rCur, 2).Value = mis: ws.Cells(rCur, 2).HorizontalAlignment = xlCenter
+            ws.Cells(rCur, 3).Formula = failFormula: ws.Cells(rCur, 3).NumberFormat = "#,##0"
+            ws.Cells(rCur, 4).Formula = expFormula: ws.Cells(rCur, 4).NumberFormat = "#,##0"
+            ws.Cells(rCur, 5).Formula = "=IF(D" & rCur & ">0,C" & rCur & "/D" & rCur & ",0)": ws.Cells(rCur, 5).NumberFormat = "0.000%"
+
+            If mis = 0 Then
+                ws.Cells(rCur, 6).Formula = "=E" & rCur: ws.Cells(rCur, 6).NumberFormat = "0.000%"
+                For i = 7 To 12
+                    ws.Cells(rCur, i).Value = "Baseline": ws.Cells(rCur, i).HorizontalAlignment = xlCenter
+                    ws.Cells(rCur, i).Font.Italic = True: ws.Cells(rCur, i).Font.Color = RGB(100, 116, 139)
+                Next i
+                ws.Cells(rCur, 13).Formula = "=" & pRef: ws.Cells(rCur, 13).NumberFormat = "0.00%"
+            Else
+                ws.Cells(rCur, 6).Formula = "=F" & (rCur - 1) & "+E" & rCur: ws.Cells(rCur, 6).NumberFormat = "0.000%": ws.Cells(rCur, 6).Font.Bold = True
+                ws.Cells(rCur, 7).Formula = "=WEIBULL(B" & rCur & ",Summary!$C$7,Summary!$C$8,TRUE)": ws.Cells(rCur, 7).NumberFormat = "0.000%"
+                ws.Cells(rCur, 8).Formula = "=WEIBULL(B" & rCur & ",Summary!$C$9,Summary!$C$10,TRUE)": ws.Cells(rCur, 8).NumberFormat = "0.000%"
+                ws.Cells(rCur, 9).Formula = "=M" & rCur & "*G" & rCur & "+(1-M" & rCur & ")*H" & rCur: ws.Cells(rCur, 9).NumberFormat = "0.000%": ws.Cells(rCur, 9).Font.Bold = True
+                ws.Cells(rCur, 10).Formula = "=F" & rCur & "-I" & rCur: ws.Cells(rCur, 10).NumberFormat = "+0.000%;-0.000%;0.000%"
+                ws.Cells(rCur, 11).Formula = "=J" & rCur & "^2": ws.Cells(rCur, 11).NumberFormat = "0.00E+00"
+                ws.Cells(rCur, 12).Formula = "=(F" & rCur & "-AVERAGE($F$" & fitStart(w) & ":$F$" & fitEnd(w) & "))^2": ws.Cells(rCur, 12).NumberFormat = "0.00E+00"
+                ws.Cells(rCur, 13).Formula = "=" & pRef: ws.Cells(rCur, 13).NumberFormat = "0.00%"
+            End If
+            For i = 1 To 13: ApplyBorder ws.Cells(rCur, i): Next i
+            rCur = rCur + 1
+        Next mis
+    Next w
+
+    rGof = rCur + 2
+    ws.Range(ws.Cells(rGof, 1), ws.Cells(rGof, 7)).Merge
+    ws.Cells(rGof, 1).Value = "GOODNESS-OF-FIT & JOINT SSE OPTIMIZATION OBJECTIVE"
+    StyleSection ws.Range(ws.Cells(rGof, 1), ws.Cells(rGof, 7))
+
+    Dim gHdrs As Variant
+    gHdrs = Array("Action Window", "Fit Points (n)", "Mixing Weight (p)", "Window SSE", "Window SST", "RMSE (% pts)", "Goodness of Fit (R2)")
+    For i = 0 To UBound(gHdrs): ws.Cells(rGof + 1, i + 1).Value = gHdrs(i): StyleHeader ws.Cells(rGof + 1, i + 1): Next i
+
+    For w = 1 To nWin
+        rr = rGof + 1 + w
+        ws.Cells(rr, 1).Value = wNames(w): ws.Cells(rr, 1).Font.Bold = True
+        ws.Cells(rr, 2).Formula = "=COUNT(K" & fitStart(w) & ":K" & fitEnd(w) & ")": ws.Cells(rr, 2).HorizontalAlignment = xlCenter
+        ws.Cells(rr, 3).Formula = "=Summary!$C$" & (10 + w): ws.Cells(rr, 3).NumberFormat = "0.00%"
+        ws.Cells(rr, 4).Formula = "=SUM(K" & fitStart(w) & ":K" & fitEnd(w) & ")": ws.Cells(rr, 4).NumberFormat = "0.0000E+00"
+        ws.Cells(rr, 5).Formula = "=SUM(L" & fitStart(w) & ":L" & fitEnd(w) & ")": ws.Cells(rr, 5).NumberFormat = "0.0000E+00"
+        ws.Cells(rr, 6).Formula = "=IF(B" & rr & ">0,SQRT(D" & rr & "/B" & rr & "),0)": ws.Cells(rr, 6).NumberFormat = "0.000%"
+        ws.Cells(rr, 7).Formula = "=IF(E" & rr & ">0,1-D" & rr & "/E" & rr & ",0)": ws.Cells(rr, 7).NumberFormat = "0.0000%": ws.Cells(rr, 7).Font.Bold = True
+        For i = 1 To 7: ApplyBorder ws.Cells(rr, i): Next i
+    Next w
+
+    objRow = rGof + 2 + nWin
+    ws.Cells(objRow, 1).Value = "TOTAL JOINT SSE (SOLVER OBJECTIVE -> MIN)"
+    ws.Cells(objRow, 2).Formula = "=SUM(B" & (rGof + 2) & ":B" & (objRow - 1) & ")": ws.Cells(objRow, 2).HorizontalAlignment = xlCenter
+    ws.Cells(objRow, 3).Value = "--": ws.Cells(objRow, 3).HorizontalAlignment = xlCenter
+    ws.Cells(objRow, 4).Formula = "=SUM(D" & (rGof + 2) & ":D" & (objRow - 1) & ")": ws.Cells(objRow, 4).NumberFormat = "0.0000E+00"
+    ws.Cells(objRow, 5).Formula = "=SUM(E" & (rGof + 2) & ":E" & (objRow - 1) & ")": ws.Cells(objRow, 5).NumberFormat = "0.0000E+00"
+    ws.Cells(objRow, 6).Formula = "=IF(B" & objRow & ">0,SQRT(D" & objRow & "/B" & objRow & "),0)": ws.Cells(objRow, 6).NumberFormat = "0.000%"
+    ws.Cells(objRow, 7).Formula = "=IF(E" & objRow & ">0,1-D" & objRow & "/E" & objRow & ",0)": ws.Cells(objRow, 7).NumberFormat = "0.0000%"
+    For i = 1 To 7
+        StyleTotalCell ws.Cells(objRow, i)
+        If i = 4 Then ws.Cells(objRow, i).Interior.Color = RGB(254, 240, 138)
+    Next i
+
+    paramStartRow = objRow + 3
+    totalVars = 4 + nWin
+    ws.Range(ws.Cells(paramStartRow - 1, 1), ws.Cells(paramStartRow - 1, 2)).Merge
+    ws.Cells(paramStartRow - 1, 1).Value = "SOLVER VARIABLE CELLS (B" & paramStartRow & ":B" & (paramStartRow + totalVars - 1) & ") - ARBITRARY INITIAL GUESSES"
+    StyleSection ws.Range(ws.Cells(paramStartRow - 1, 1), ws.Cells(paramStartRow - 1, 2))
+
+    Dim baseLbls As Variant, baseVals As Variant, baseFmts As Variant
+    baseLbls = Array("Subpop 1 Shape (Beta 1)", "Subpop 1 Scale (Eta 1)", "Subpop 2 Shape (Beta 2)", "Subpop 2 Scale (Eta 2)")
+    baseVals = Array(1#, 200#, 1#, 1500#)
+    baseFmts = Array("0.000000", "0.0000", "0.000000", "0.0000")
+    For i = 0 To 3
+        rr = paramStartRow + i
+        ws.Cells(rr, 1).Value = baseLbls(i): ws.Cells(rr, 1).Font.Bold = True: ApplyBorder ws.Cells(rr, 1)
+        With ws.Cells(rr, 2)
+            .Value = baseVals(i): .NumberFormat = baseFmts(i)
+            .Interior.Color = RGB(235, 245, 255): .Font.Bold = True: .Font.Color = RGB(15, 76, 129)
+            ApplyBorder ws.Cells(rr, 2)
+        End With
+    Next i
+
+    Dim pInit As Double
+    For w = 1 To nWin
+        rr = paramStartRow + 3 + w
+        If nWin = 1 Then pInit = 0.5 Else pInit = Round(0.6 - 0.5 * (w - 1) / (nWin - 1), 2)
+        ws.Cells(rr, 1).Value = "Mixing Weight p" & w & " (" & GetWinShortLabel(w, nActions, actDts) & ")"
+        ws.Cells(rr, 1).Font.Bold = True: ApplyBorder ws.Cells(rr, 1)
+        With ws.Cells(rr, 2)
+            .Value = pInit: .NumberFormat = "0.00%"
+            .Interior.Color = RGB(235, 245, 255): .Font.Bold = True: .Font.Color = RGB(15, 76, 129)
+            ApplyBorder ws.Cells(rr, 2)
+        End With
+    Next w
+
+    Dim pFirstRow As Long, pLastRow As Long
+    pFirstRow = paramStartRow + 4
+    pLastRow = paramStartRow + totalVars - 1
+
+    ws.Range(ws.Cells(rGof, 9), ws.Cells(rGof, 13)).Merge
+    ws.Cells(rGof, 9).Value = "EXCEL SOLVER SETUP (DATA -> SOLVER)"
+    StyleSection ws.Range(ws.Cells(rGof, 9), ws.Cells(rGof, 13))
+
+    Dim sKeys As Variant, sVals As Variant
+    sKeys = Array("1. Set Objective:", "2. By Changing Cells:", "3. Lower Bounds:", "4. Upper Bounds:", "5. Solving Method:")
+    sVals = Array("$D$" & objRow & "  ->  Min", _
+                  "$B$" & paramStartRow & ":$B$" & pLastRow, _
+                  "$B$" & paramStartRow & ">=0.5; $B$" & (paramStartRow + 1) & ">=5; $B$" & (paramStartRow + 2) & ">=0.5; $B$" & (paramStartRow + 3) & ">=400; $B$" & pFirstRow & ":$B$" & pLastRow & ">=0", _
+                  "$B$" & paramStartRow & "<=2.5; $B$" & (paramStartRow + 1) & "<=400; $B$" & (paramStartRow + 2) & "<=1.3; $B$" & (paramStartRow + 3) & "<=5000; $B$" & pFirstRow & ":$B$" & pLastRow & "<=1", _
+                  "GRG Nonlinear (Options -> Use Automatic Scaling + Use Multistart)")
+    For i = 0 To 4
+        rr = rGof + 1 + i
+        ws.Cells(rr, 9).Value = sKeys(i): ws.Cells(rr, 9).Font.Bold = True: ws.Cells(rr, 9).Interior.Color = RGB(235, 245, 255): ApplyBorder ws.Cells(rr, 9)
+        ws.Range(ws.Cells(rr, 10), ws.Cells(rr, 13)).Merge
+        ws.Cells(rr, 10).Value = sVals(i): ws.Cells(rr, 10).WrapText = True
+        For c = 10 To 13: ApplyBorder ws.Cells(rr, c): Next c
+    Next i
+
+    Dim colW As Variant
+    colW = Array(32, 10, 16, 15, 16, 17, 16, 16, 18, 15, 14, 14, 15)
+    For i = 0 To UBound(colW): ws.Columns(i + 1).ColumnWidth = colW(i): Next i
+    FreezeAt ws, "C5"
+End Sub
+
+' ==============================================================================
+' SHEET 3: Nevada Forecast (Monthly)
+' ==============================================================================
+Private Sub Build_Nevada_Forecast_Sheet(startDt As Date, nMonths As Long, nActions As Long, nWin As Long, _
+                                        actIdx() As Long, actDts() As Date, maxMIS As Long, rMaxMIS As Long)
+    Dim ws As Worksheet
+    Dim c As Long, r As Long, mOff As Long, col As Long, rEx As Long, mIdx As Long, w As Long
+    Dim mtCol As Long, cumCol As Long, dtCol As Long, lastC As String, totRow As Long
+    Dim ageStr As String, ageM1 As String, pRef As String, f1 As String, ft As String, ftm1 As String
+
+    Set ws = ThisWorkbook.Worksheets("Nevada Forecast (Monthly)")
+    mtCol = nMonths + 3: cumCol = nMonths + 4: dtCol = nMonths + 5
+    lastC = ColLtr(nMonths + 2)
+
+    StyleBanner ws, dtCol, _
+        "NEVADA CHART - ACTUALS & MIXED WEIBULL MONTHLY FORECAST (" & maxMIS & "-MONTH HORIZON)", _
+        "Green = Actuals linked from Input sheet | Blue = Mixed Weibull incremental forecast N * [F_mix(t) - F_mix(t-1)]"
+
+    ws.Cells(3, 1).Value = "Month Idx": ws.Cells(3, 1).Font.Bold = True
+    ws.Cells(3, 2).Value = "Cohort Idx ->": ws.Cells(3, 2).Font.Bold = True
+    ws.Cells(4, 2).Value = "Production Qty ->": ws.Cells(4, 2).Font.Bold = True
+    ws.Cells(5, 2).Value = "Action Window ->": ws.Cells(5, 2).Font.Bold = True
+    ws.Cells(6, 2).Value = "Mixing Weight (p) ->": ws.Cells(6, 2).Font.Bold = True
+    ws.Cells(7, 1).Value = "Idx": StyleHeader ws.Cells(7, 1)
+    ws.Cells(7, 2).Value = "Failure Month": StyleHeader ws.Cells(7, 2)
+
+    For c = 0 To nMonths - 1
+        col = 3 + c
+        w = GetWinIdx(c, actIdx, nActions)
+        ws.Cells(3, col).Value = c: ws.Cells(3, col).Font.Bold = True: ws.Cells(3, col).HorizontalAlignment = xlCenter: ApplyBorder ws.Cells(3, col)
+        ws.Cells(4, col).Formula = "='Input Nevada Chart (Actuals)'!" & ColLtr(2 + c) & "5": ws.Cells(4, col).Font.Bold = True: ws.Cells(4, col).NumberFormat = "#,##0": ApplyBorder ws.Cells(4, col)
+
+        ws.Cells(5, col).Value = GetWinShortLabel(w, nActions, actDts): ws.Cells(5, col).Interior.Color = GetWinColor(w)
+        ws.Cells(5, col).Font.Bold = True: ws.Cells(5, col).Font.Size = 8.5: ws.Cells(5, col).HorizontalAlignment = xlCenter: ApplyBorder ws.Cells(5, col)
+
+        ws.Cells(6, col).Formula = "=Summary!$C$" & (10 + w)
+        ws.Cells(6, col).NumberFormat = "0.00%": ws.Cells(6, col).Interior.Color = RGB(235, 245, 255): ws.Cells(6, col).Font.Bold = True: ws.Cells(6, col).HorizontalAlignment = xlCenter: ApplyBorder ws.Cells(6, col)
+
+        ws.Cells(7, col).Value = DateAdd("m", c, startDt): ws.Cells(7, col).NumberFormat = "mmm-yy": StyleHeader ws.Cells(7, col)
+    Next c
+
+    ws.Cells(4, mtCol).Formula = "=SUM(C4:" & lastC & "4)": ws.Cells(4, mtCol).NumberFormat = "#,##0": StyleTotalCell ws.Cells(4, mtCol)
+    ws.Cells(7, mtCol).Value = "Monthly Total": StyleHeader ws.Cells(7, mtCol)
+    ws.Cells(7, cumCol).Value = "Cumulative Total": StyleHeader ws.Cells(7, cumCol)
+    ws.Cells(7, dtCol).Value = "Data Type": StyleHeader ws.Cells(7, dtCol)
+
+    For r = 0 To nMonths - 1
+        rEx = 8 + r
+        ws.Cells(rEx, 1).Value = r: ws.Cells(rEx, 1).HorizontalAlignment = xlCenter: ApplyBorder ws.Cells(rEx, 1)
+        ws.Cells(rEx, 2).Value = DateAdd("m", r, startDt): ws.Cells(rEx, 2).NumberFormat = "mmm-yy": ws.Cells(rEx, 2).Font.Bold = True: ws.Cells(rEx, 2).HorizontalAlignment = xlCenter: ApplyBorder ws.Cells(rEx, 2)
+        For c = 0 To nMonths - 1
+            col = 3 + c: ApplyBorder ws.Cells(rEx, col)
+            If c <= r Then
+                ws.Cells(rEx, col).Formula = "='Input Nevada Chart (Actuals)'!" & ColLtr(2 + c) & (7 + r)
+                ws.Cells(rEx, col).Interior.Color = RGB(230, 244, 234): ws.Cells(rEx, col).Font.Color = RGB(20, 83, 45): ws.Cells(rEx, col).NumberFormat = "#,##0"
+            End If
+        Next c
+        ws.Cells(rEx, mtCol).Formula = "=SUM(C" & rEx & ":" & lastC & rEx & ")": ws.Cells(rEx, mtCol).NumberFormat = "#,##0.0": ws.Cells(rEx, mtCol).Font.Bold = True: ws.Cells(rEx, mtCol).Interior.Color = RGB(230, 244, 234): ApplyBorder ws.Cells(rEx, mtCol)
+        If r = 0 Then ws.Cells(rEx, cumCol).Formula = "=" & ColLtr(mtCol) & rEx Else ws.Cells(rEx, cumCol).Formula = "=" & ColLtr(cumCol) & (rEx - 1) & "+" & ColLtr(mtCol) & rEx
+        ws.Cells(rEx, cumCol).NumberFormat = "#,##0.0": ws.Cells(rEx, cumCol).Font.Bold = True: ws.Cells(rEx, cumCol).Interior.Color = RGB(230, 244, 234): ApplyBorder ws.Cells(rEx, cumCol)
+        ws.Cells(rEx, dtCol).Value = "Actual": ws.Cells(rEx, dtCol).HorizontalAlignment = xlCenter: ws.Cells(rEx, dtCol).Interior.Color = RGB(230, 244, 234): ApplyBorder ws.Cells(rEx, dtCol)
+    Next r
+
+    For mOff = 0 To maxMIS - 1
+        mIdx = nMonths + mOff
+        rEx = 8 + nMonths + mOff
+        ws.Cells(rEx, 1).Value = mIdx: ws.Cells(rEx, 1).HorizontalAlignment = xlCenter: ApplyBorder ws.Cells(rEx, 1)
+        ws.Cells(rEx, 2).Value = DateAdd("m", mIdx, startDt): ws.Cells(rEx, 2).NumberFormat = "mmm-yy": ws.Cells(rEx, 2).Font.Bold = True: ws.Cells(rEx, 2).HorizontalAlignment = xlCenter: ApplyBorder ws.Cells(rEx, 2)
+
+        For c = 0 To nMonths - 1
+            col = 3 + c
+            Dim cl As String: cl = ColLtr(col)
+            ageStr = "($A" & rEx & "-" & cl & "$3)"
+            ageM1 = "($A" & rEx & "-" & cl & "$3-1)"
+            pRef = cl & "$6"
+            f1 = "(" & pRef & "*WEIBULL(1,Summary!$C$7,Summary!$C$8,TRUE)+(1-" & pRef & ")*WEIBULL(1,Summary!$C$9,Summary!$C$10,TRUE))"
+            ft = "(" & pRef & "*WEIBULL(" & ageStr & ",Summary!$C$7,Summary!$C$8,TRUE)+(1-" & pRef & ")*WEIBULL(" & ageStr & ",Summary!$C$9,Summary!$C$10,TRUE))"
+            ftm1 = "(" & pRef & "*WEIBULL(" & ageM1 & ",Summary!$C$7,Summary!$C$8,TRUE)+(1-" & pRef & ")*WEIBULL(" & ageM1 & ",Summary!$C$9,Summary!$C$10,TRUE))"
+
+            With ws.Cells(rEx, col)
+                .Formula = "=IF(AND(" & ageStr & ">=1," & ageStr & "<=Summary!$C$" & rMaxMIS & "),IF(" & ageStr & "=1," & cl & "$4*" & f1 & "," & cl & "$4*(" & ft & "-" & ftm1 & ")),0)"
+                .Interior.Color = RGB(239, 246, 255): .Font.Color = RGB(30, 58, 138): .NumberFormat = "#,##0.0": ApplyBorder ws.Cells(rEx, col)
+            End With
+        Next c
+        ws.Cells(rEx, mtCol).Formula = "=SUM(C" & rEx & ":" & lastC & rEx & ")": ws.Cells(rEx, mtCol).NumberFormat = "#,##0.0": ws.Cells(rEx, mtCol).Font.Bold = True: ws.Cells(rEx, mtCol).Interior.Color = RGB(239, 246, 255): ApplyBorder ws.Cells(rEx, mtCol)
+        ws.Cells(rEx, cumCol).Formula = "=" & ColLtr(cumCol) & (rEx - 1) & "+" & ColLtr(mtCol) & rEx: ws.Cells(rEx, cumCol).NumberFormat = "#,##0.0": ws.Cells(rEx, cumCol).Font.Bold = True: ws.Cells(rEx, cumCol).Interior.Color = RGB(239, 246, 255): ApplyBorder ws.Cells(rEx, cumCol)
+        ws.Cells(rEx, dtCol).Value = "Forecast": ws.Cells(rEx, dtCol).HorizontalAlignment = xlCenter: ws.Cells(rEx, dtCol).Interior.Color = RGB(239, 246, 255): ApplyBorder ws.Cells(rEx, dtCol)
+    Next mOff
+
+    totRow = 8 + nMonths + maxMIS
+    ws.Cells(totRow, 2).Value = maxMIS & "-Month Total": StyleTotalCell ws.Cells(totRow, 2)
+    For col = 3 To mtCol
+        ws.Cells(totRow, col).Formula = "=SUM(" & ColLtr(col) & "8:" & ColLtr(col) & (totRow - 1) & ")"
+        ws.Cells(totRow, col).NumberFormat = "#,##0.0": StyleTotalCell ws.Cells(totRow, col)
+    Next col
+
+    ws.Columns(1).ColumnWidth = 9: ws.Columns(2).ColumnWidth = 18
+    For col = 3 To mtCol - 1: ws.Columns(col).ColumnWidth = 12.5: Next col
+    ws.Columns(mtCol).ColumnWidth = 14: ws.Columns(cumCol).ColumnWidth = 16: ws.Columns(dtCol).ColumnWidth = 11
+    FreezeAt ws, "C8"
+End Sub
+
+' ==============================================================================
+' SHEET 4: Monthly Forecast Summary
+' ==============================================================================
+Private Sub Build_Monthly_Summary_Sheet(nMonths As Long, maxMIS As Long, rTotProd As Long)
+    Dim ws As Worksheet
+    Dim i As Long, rMfs As Long, rNv As Long, totRow As Long, col As Long
+    Dim mtLtr As String, cumLtr As String, lastC As String, hdrs As Variant
+
+    Set ws = ThisWorkbook.Worksheets("Monthly Forecast Summary")
+    mtLtr = ColLtr(nMonths + 3): cumLtr = ColLtr(nMonths + 4): lastC = ColLtr(nMonths + 2)
+
+    StyleBanner ws, 8, _
+        "MONTHLY FAILURE FORECAST SUMMARY (" & maxMIS & " MONTHS POST-ACTUALS)", _
+        "Aggregated monthly Mixed Weibull predictions across all " & nMonths & " cohorts through MIS " & maxMIS
+
+    hdrs = Array("Forecast Month #", "Calendar Month", "Active Cohorts", "Mixed Weibull Monthly Failures", _
+                 "Cumulative Forecast Failures", "Cumulative All-Time Failures", "Monthly FR (%)", "Cumulative All-Time FR (%)")
+    For i = 0 To UBound(hdrs): ws.Cells(4, i + 1).Value = hdrs(i): StyleHeader ws.Cells(4, i + 1): Next i
+
+    For i = 0 To maxMIS - 1
+        rMfs = 5 + i: rNv = 8 + nMonths + i
+        ws.Cells(rMfs, 1).Value = i + 1: ws.Cells(rMfs, 1).HorizontalAlignment = xlCenter
+        ws.Cells(rMfs, 2).Formula = "='Nevada Forecast (Monthly)'!B" & rNv: ws.Cells(rMfs, 2).NumberFormat = "mmm-yy": ws.Cells(rMfs, 2).Font.Bold = True: ws.Cells(rMfs, 2).HorizontalAlignment = xlCenter
+        ws.Cells(rMfs, 3).Formula = "=COUNTIF('Nevada Forecast (Monthly)'!C" & rNv & ":" & lastC & rNv & ","">0"")": ws.Cells(rMfs, 3).HorizontalAlignment = xlCenter
+        ws.Cells(rMfs, 4).Formula = "='Nevada Forecast (Monthly)'!" & mtLtr & rNv: ws.Cells(rMfs, 4).NumberFormat = "#,##0.0": ws.Cells(rMfs, 4).Font.Bold = True
+        If i = 0 Then ws.Cells(rMfs, 5).Formula = "=D" & rMfs Else ws.Cells(rMfs, 5).Formula = "=E" & (rMfs - 1) & "+D" & rMfs
+        ws.Cells(rMfs, 5).NumberFormat = "#,##0.0"
+        ws.Cells(rMfs, 6).Formula = "='Nevada Forecast (Monthly)'!" & cumLtr & rNv: ws.Cells(rMfs, 6).NumberFormat = "#,##0.0"
+        ws.Cells(rMfs, 7).Formula = "=IF(Summary!$C$" & rTotProd & ">0,D" & rMfs & "/Summary!$C$" & rTotProd & ",0)": ws.Cells(rMfs, 7).NumberFormat = "0.00%"
+        ws.Cells(rMfs, 8).Formula = "=IF(Summary!$C$" & rTotProd & ">0,F" & rMfs & "/Summary!$C$" & rTotProd & ",0)": ws.Cells(rMfs, 8).NumberFormat = "0.00%"
+        For col = 1 To 8: ApplyBorder ws.Cells(rMfs, col): Next col
+    Next i
+
+    totRow = 5 + maxMIS
+    ws.Cells(totRow, 2).Value = "Total Forecast"
+    ws.Cells(totRow, 4).Formula = "=SUM(D5:D" & (totRow - 1) & ")": ws.Cells(totRow, 4).NumberFormat = "#,##0.0"
+    ws.Cells(totRow, 5).Formula = "=E" & (totRow - 1): ws.Cells(totRow, 5).NumberFormat = "#,##0.0"
+    ws.Cells(totRow, 6).Formula = "=F" & (totRow - 1): ws.Cells(totRow, 6).NumberFormat = "#,##0.0"
+    ws.Cells(totRow, 7).Formula = "=IF(Summary!$C$" & rTotProd & ">0,D" & totRow & "/Summary!$C$" & rTotProd & ",0)": ws.Cells(totRow, 7).NumberFormat = "0.00%"
+    ws.Cells(totRow, 8).Formula = "=IF(Summary!$C$" & rTotProd & ">0,F" & totRow & "/Summary!$C$" & rTotProd & ",0)": ws.Cells(totRow, 8).NumberFormat = "0.00%"
+    For i = 1 To 8: StyleTotalCell ws.Cells(totRow, i): Next i
+
+    For i = 1 To 8: ws.Columns(i).ColumnWidth = 20: Next i
+    FreezeAt ws, "C5"
+End Sub
+
+' ==============================================================================
+' SHEET 5: Mixed Weibull Curve
+' ==============================================================================
+Private Sub Build_Weibull_Curve_Sheet(nActions As Long, nWin As Long, actDts() As Date, maxMIS As Long, rTotProd As Long, rWinStart As Long)
+    Dim ws As Worksheet, i As Long, w As Long, mis As Long, r As Long, col As Long
+    Dim maxCol As Long, fleetCol As Long, relCol As Long, cumCol As Long, numExpr As String
+
+    Set ws = ThisWorkbook.Worksheets("Mixed Weibull Curve")
+    fleetCol = 5 + nWin: relCol = 6 + nWin: cumCol = 7 + nWin: maxCol = cumCol
+
+    StyleBanner ws, maxCol, _
+        "MIXED WEIBULL RELIABILITY & FAILURE CURVE (MIS 1 TO " & maxMIS & ")", _
+        "Subpopulation 1 & 2 CDFs, " & nWin & " Action-Window Mixed F(t) Curves, and Fleet-Weighted Reliability"
+
+    ws.Cells(4, 1).Value = "MIS (t)": StyleHeader ws.Cells(4, 1)
+    ws.Cells(4, 2).Value = "Year": StyleHeader ws.Cells(4, 2)
+    ws.Cells(4, 3).Value = "Subpop 1 F1(t)": StyleHeader ws.Cells(4, 3)
+    ws.Cells(4, 4).Value = "Subpop 2 F2(t)": StyleHeader ws.Cells(4, 4)
+    For w = 1 To nWin
+        ws.Cells(4, 4 + w).Value = GetWinShortLabel(w, nActions, actDts) & " F(t)": StyleHeader ws.Cells(4, 4 + w)
+    Next w
+    ws.Cells(4, fleetCol).Value = "Fleet-Weighted F(t)": StyleHeader ws.Cells(4, fleetCol)
+    ws.Cells(4, relCol).Value = "Fleet Reliability R(t)": StyleHeader ws.Cells(4, relCol)
+    ws.Cells(4, cumCol).Value = "Fleet Cumulative Failures": StyleHeader ws.Cells(4, cumCol)
+
+    For mis = 1 To maxMIS
+        r = 4 + mis
+        ws.Cells(r, 1).Value = mis: ws.Cells(r, 1).HorizontalAlignment = xlCenter: ws.Cells(r, 1).Font.Bold = True
+        ws.Cells(r, 2).Value = "Year " & (Int((mis - 1) / 12) + 1): ws.Cells(r, 2).HorizontalAlignment = xlCenter
+        ws.Cells(r, 3).Formula = "=WEIBULL(A" & r & ",Summary!$C$7,Summary!$C$8,TRUE)": ws.Cells(r, 3).NumberFormat = "0.00%"
+        ws.Cells(r, 4).Formula = "=WEIBULL(A" & r & ",Summary!$C$9,Summary!$C$10,TRUE)": ws.Cells(r, 4).NumberFormat = "0.00%"
+
+        numExpr = ""
+        For w = 1 To nWin
+            ws.Cells(r, 4 + w).Formula = "=Summary!$C$" & (10 + w) & "*C" & r & "+(1-Summary!$C$" & (10 + w) & ")*D" & r
+            ws.Cells(r, 4 + w).NumberFormat = "0.00%"
+            If numExpr <> "" Then numExpr = numExpr & "+"
+            numExpr = numExpr & "Summary!$C$" & (rWinStart + w - 1) & "*" & ColLtr(4 + w) & r
+        Next w
+
+        ws.Cells(r, fleetCol).Formula = "=IF(Summary!$C$" & rTotProd & ">0,(" & numExpr & ")/Summary!$C$" & rTotProd & ",0)"
+        ws.Cells(r, fleetCol).NumberFormat = "0.00%": ws.Cells(r, fleetCol).Font.Bold = True
+        ws.Cells(r, relCol).Formula = "=1-" & ColLtr(fleetCol) & r: ws.Cells(r, relCol).NumberFormat = "0.00%"
+        ws.Cells(r, cumCol).Formula = "=" & ColLtr(fleetCol) & r & "*Summary!$C$" & rTotProd: ws.Cells(r, cumCol).NumberFormat = "#,##0.0"
+
+        For col = 1 To maxCol: ApplyBorder ws.Cells(r, col): Next col
+    Next mis
+
+    For i = 1 To maxCol: ws.Columns(i).ColumnWidth = 17: Next i
+    FreezeAt ws, "C5"
+End Sub
+
+' ==============================================================================
+' SHEET 6: Summary Dashboard
+' ==============================================================================
+Private Sub Build_Summary_Sheet(startDt As Date, endDt As Date, nMonths As Long, nActions As Long, nWin As Long, _
+                                actIdx() As Long, actDts() As Date, maxMIS As Long, objRow As Long, paramStartRow As Long, _
+                                rMaxMIS As Long, rTotProd As Long, rSec2 As Long, rSec3 As Long, rWinStart As Long)
+    Dim ws As Worksheet, i As Long, w As Long, r As Long
+    Dim lastC As String, cumLtr As String, mfsTotRow As Long, lastActRow As Long
+
+    Set ws = ThisWorkbook.Worksheets("Summary")
+    lastC = ColLtr(nMonths + 2): cumLtr = ColLtr(nMonths + 4)
+    mfsTotRow = 5 + maxMIS: lastActRow = 7 + nMonths
+
+    StyleBanner ws, 8, _
+        "MIXED WEIBULL WARRANTY FAILURE FORECAST - EXECUTIVE SUMMARY", _
+        "Period: " & Format(startDt, "mmm-yy") & " to " & Format(endDt, "mmm-yy") & " (" & nMonths & " Cohorts) | " & nActions & " Action(s) -> " & nWin & " Mixing Weights | Horizon: " & maxMIS & " MIS"
+
+    ws.Range("B4:D4").Merge: ws.Range("B4").Value = "1. MIXED WEIBULL PARAMETERS (LINKED TO DERIVATION)"
+    StyleSection ws.Range("B4:D4")
+    ws.Cells(5, 2).Value = "Parameter": StyleHeader ws.Cells(5, 2)
+    ws.Cells(5, 3).Value = "Value": StyleHeader ws.Cells(5, 3)
+    ws.Cells(5, 4).Value = "Notes": StyleHeader ws.Cells(5, 4)
+
+    ws.Range("B6:D6").Merge: ws.Range("B6").Value = "F(t) = p*[1 - exp(-(t/Eta1)^Beta1)] + (1-p)*[1 - exp(-(t/Eta2)^Beta2)]"
+    ws.Range("B6").Font.Bold = True: ws.Range("B6").Font.Italic = True: ws.Range("B6").HorizontalAlignment = xlCenter
+    ws.Range("B6").Interior.Color = RGB(235, 245, 255): ApplyBorder ws.Range("B6:D6")
+
+    Dim baseLbls As Variant, baseFmts As Variant
+    baseLbls = Array("Subpop 1 Shape (Beta 1)", "Subpop 1 Scale (Eta 1)", "Subpop 2 Shape (Beta 2)", "Subpop 2 Scale (Eta 2)")
+    baseFmts = Array("0.000000", "0.0000", "0.000000", "0.0000")
+    For i = 0 To 3
+        r = 7 + i
+        ws.Cells(r, 2).Value = baseLbls(i): ws.Cells(r, 2).Font.Bold = True
+        ws.Cells(r, 3).Formula = "='Mixed Weibull Derivation'!B" & (paramStartRow + i)
+        ws.Cells(r, 3).NumberFormat = baseFmts(i): ws.Cells(r, 3).Font.Bold = True: ws.Cells(r, 3).Interior.Color = RGB(235, 245, 255)
+        ws.Cells(r, 4).Value = "Linked to Solver cell B" & (paramStartRow + i)
+        ApplyBorder ws.Cells(r, 2): ApplyBorder ws.Cells(r, 3): ApplyBorder ws.Cells(r, 4)
+    Next i
+
+    For w = 1 To nWin
+        r = 10 + w
+        ws.Cells(r, 2).Value = "Mixing Weight p" & w & " (" & GetWinShortLabel(w, nActions, actDts) & ")"
+        ws.Cells(r, 2).Font.Bold = True
+        ws.Cells(r, 3).Formula = "='Mixed Weibull Derivation'!B" & (paramStartRow + 3 + w)
+        ws.Cells(r, 3).NumberFormat = "0.00%": ws.Cells(r, 3).Font.Bold = True: ws.Cells(r, 3).Interior.Color = RGB(235, 245, 255)
+        ws.Cells(r, 4).Value = "Linked to Solver cell B" & (paramStartRow + 3 + w)
+        ApplyBorder ws.Cells(r, 2): ApplyBorder ws.Cells(r, 3): ApplyBorder ws.Cells(r, 4)
+    Next w
+
+    ws.Cells(rMaxMIS, 2).Value = "Forecast Horizon (Max MIS)": ws.Cells(rMaxMIS, 2).Font.Bold = True
+    ws.Cells(rMaxMIS, 3).Formula = "='Control Panel'!C9": ws.Cells(rMaxMIS, 3).NumberFormat = "#,##0": ws.Cells(rMaxMIS, 3).Font.Bold = True: ws.Cells(rMaxMIS, 3).Interior.Color = RGB(235, 245, 255)
+    ws.Cells(rMaxMIS, 4).Value = "Months in Service per cohort"
+    ApplyBorder ws.Cells(rMaxMIS, 2): ApplyBorder ws.Cells(rMaxMIS, 3): ApplyBorder ws.Cells(rMaxMIS, 4)
+
+    ws.Cells(rTotProd, 2).Value = "Total Production Quantity (N)": ws.Cells(rTotProd, 2).Font.Bold = True
+    ws.Cells(rTotProd, 3).Formula = "=SUM('Nevada Forecast (Monthly)'!C4:" & lastC & "4)": ws.Cells(rTotProd, 3).NumberFormat = "#,##0": StyleTotalCell ws.Cells(rTotProd, 3)
+    ws.Cells(rTotProd, 4).Value = "Total units across " & nMonths & " cohorts"
+    ApplyBorder ws.Cells(rTotProd, 2): ApplyBorder ws.Cells(rTotProd, 4)
+
+    ws.Range(ws.Cells(rSec2, 2), ws.Cells(rSec2, 4)).Merge: ws.Cells(rSec2, 2).Value = "2. ACTUAL VS. FORECAST SUMMARY"
+    StyleSection ws.Range(ws.Cells(rSec2, 2), ws.Cells(rSec2, 4))
+    ws.Cells(rSec2 + 1, 2).Value = "Metric": StyleHeader ws.Cells(rSec2 + 1, 2)
+    ws.Cells(rSec2 + 1, 3).Value = "Mixed Weibull": StyleHeader ws.Cells(rSec2 + 1, 3)
+    ws.Cells(rSec2 + 1, 4).Value = "Basis": StyleHeader ws.Cells(rSec2 + 1, 4)
+
+    ws.Cells(rSec2 + 2, 2).Value = "Actual Failures": ws.Cells(rSec2 + 2, 3).Formula = "='Nevada Forecast (Monthly)'!" & cumLtr & lastActRow: ws.Cells(rSec2 + 2, 3).NumberFormat = "#,##0.0": ws.Cells(rSec2 + 2, 4).Value = Format(startDt, "mmm-yy") & " to " & Format(endDt, "mmm-yy")
+    ws.Cells(rSec2 + 3, 2).Value = "Forecasted Failures (Post-Actuals)": ws.Cells(rSec2 + 3, 3).Formula = "='Monthly Forecast Summary'!D" & mfsTotRow: ws.Cells(rSec2 + 3, 3).NumberFormat = "#,##0.0": ws.Cells(rSec2 + 3, 4).Value = maxMIS & " months post-actuals"
+    ws.Cells(rSec2 + 4, 2).Value = "Combined Total Failures": ws.Cells(rSec2 + 4, 3).Formula = "=C" & (rSec2 + 2) & "+C" & (rSec2 + 3): ws.Cells(rSec2 + 4, 3).NumberFormat = "#,##0.0": ws.Cells(rSec2 + 4, 4).Value = "Actual + Forecast"
+    ws.Cells(rSec2 + 5, 2).Value = "Combined Failure Rate (%)": ws.Cells(rSec2 + 5, 3).Formula = "=IF($C$" & rTotProd & ">0,C" & (rSec2 + 4) & "/$C$" & rTotProd & ",0)": ws.Cells(rSec2 + 5, 3).NumberFormat = "0.00%": ws.Cells(rSec2 + 5, 4).Value = "Combined / Total Production"
+    For r = rSec2 + 2 To rSec2 + 5
+        For i = 2 To 4
+            ApplyBorder ws.Cells(r, i)
+            If r >= rSec2 + 4 Then StyleTotalCell ws.Cells(r, i)
+        Next i
+    Next r
+
+    ws.Range(ws.Cells(rSec3, 2), ws.Cells(rSec3, 8)).Merge: ws.Cells(rSec3, 2).Value = "3. ACTION-WINDOW THEORETICAL WEIBULL BREAKDOWN"
+    StyleSection ws.Range(ws.Cells(rSec3, 2), ws.Cells(rSec3, 8))
+    Dim awH As Variant: awH = Array("Action Window", "Prod Qty (N)", "Weight (p)", "FR % @ 3 Yr", "Failures @ 3 Yr", "FR % @ " & maxMIS & "m", "Failures @ " & maxMIS & "m")
+    For i = 0 To UBound(awH): ws.Cells(rSec3 + 1, 2 + i).Value = awH(i): StyleHeader ws.Cells(rSec3 + 1, 2 + i): Next i
+
+    Dim r3yr As Long, rMax As Long
+    If maxMIS >= 36 Then r3yr = 40 Else r3yr = 4 + maxMIS
+    rMax = 4 + maxMIS
+
+    Dim cS As Long, cE As Long, wcCol As String, rWinEnd As Long, rWinTot As Long
+    rWinEnd = rWinStart + nWin - 1
+    rWinTot = rWinEnd + 1
+
+    For w = 1 To nWin
+        r = rWinStart + w - 1
+        If w = 1 Then cS = 0 Else cS = actIdx(w - 1)
+        If w = nWin Then cE = nMonths - 1 Else cE = actIdx(w) - 1
+        wcCol = ColLtr(4 + w)
+
+        ws.Cells(r, 2).Value = GetWinShortLabel(w, nActions, actDts): ws.Cells(r, 2).Interior.Color = GetWinColor(w): ws.Cells(r, 2).Font.Bold = True
+        ws.Cells(r, 3).Formula = "=SUM('Nevada Forecast (Monthly)'!" & ColLtr(3 + cS) & "4:" & ColLtr(3 + cE) & "4)": ws.Cells(r, 3).NumberFormat = "#,##0"
+        ws.Cells(r, 4).Formula = "=C" & (10 + w): ws.Cells(r, 4).NumberFormat = "0.00%"
+        ws.Cells(r, 5).Formula = "='Mixed Weibull Curve'!" & wcCol & r3yr: ws.Cells(r, 5).NumberFormat = "0.00%"
+        ws.Cells(r, 6).Formula = "=C" & r & "*E" & r: ws.Cells(r, 6).NumberFormat = "#,##0.0"
+        ws.Cells(r, 7).Formula = "='Mixed Weibull Curve'!" & wcCol & rMax: ws.Cells(r, 7).NumberFormat = "0.00%"
+        ws.Cells(r, 8).Formula = "=C" & r & "*G" & r: ws.Cells(r, 8).NumberFormat = "#,##0.0"
+        For i = 2 To 8: ApplyBorder ws.Cells(r, i): Next i
+    Next w
+
+    ws.Cells(rWinTot, 2).Value = "Total Fleet (Theoretical)"
+    ws.Cells(rWinTot, 3).Formula = "=SUM(C" & rWinStart & ":C" & rWinEnd & ")": ws.Cells(rWinTot, 3).NumberFormat = "#,##0"
+    ws.Cells(rWinTot, 4).Formula = "=IF(C" & rWinTot & ">0,SUMPRODUCT(C" & rWinStart & ":C" & rWinEnd & ",D" & rWinStart & ":D" & rWinEnd & ")/C" & rWinTot & ",0)": ws.Cells(rWinTot, 4).NumberFormat = "0.00%"
+    ws.Cells(rWinTot, 5).Formula = "=IF(C" & rWinTot & ">0,F" & rWinTot & "/C" & rWinTot & ",0)": ws.Cells(rWinTot, 5).NumberFormat = "0.00%"
+    ws.Cells(rWinTot, 6).Formula = "=SUM(F" & rWinStart & ":F" & rWinEnd & ")": ws.Cells(rWinTot, 6).NumberFormat = "#,##0.0"
+    ws.Cells(rWinTot, 7).Formula = "=IF(C" & rWinTot & ">0,H" & rWinTot & "/C" & rWinTot & ",0)": ws.Cells(rWinTot, 7).NumberFormat = "0.00%"
+    ws.Cells(rWinTot, 8).Formula = "=SUM(H" & rWinStart & ":H" & rWinEnd & ")": ws.Cells(rWinTot, 8).NumberFormat = "#,##0.0"
+    For i = 2 To 8: StyleTotalCell ws.Cells(rWinTot, i): Next i
+
+    ws.Range("F4:H4").Merge: ws.Range("F4").Value = "4. ANNUAL FORECAST ROLLUP"
+    StyleSection ws.Range("F4:H4")
+    ws.Cells(5, 6).Value = "Calendar Year": StyleHeader ws.Cells(5, 6)
+    ws.Cells(5, 7).Value = "Predicted Failures": StyleHeader ws.Cells(5, 7)
+    ws.Cells(5, 8).Value = "Share (%)": StyleHeader ws.Cells(5, 8)
+
+    Dim fcStartYr As Long, fcEndYr As Long, yr As Long, yrRow As Long, yrTotRow As Long
+    fcStartYr = Year(DateAdd("m", nMonths, startDt))
+    fcEndYr = Year(DateAdd("m", nMonths + maxMIS - 1, startDt))
+    yrRow = 6: yrTotRow = 6 + (fcEndYr - fcStartYr + 1)
+
+    For yr = fcStartYr To fcEndYr
+        ws.Cells(yrRow, 6).Value = yr: ws.Cells(yrRow, 6).Font.Bold = True: ws.Cells(yrRow, 6).HorizontalAlignment = xlCenter
+        ws.Cells(yrRow, 7).Formula = "=SUMPRODUCT((YEAR('Monthly Forecast Summary'!$B$5:$B$" & (mfsTotRow - 1) & ")=F" & yrRow & ")*'Monthly Forecast Summary'!$D$5:$D$" & (mfsTotRow - 1) & ")"
+        ws.Cells(yrRow, 7).NumberFormat = "#,##0.0"
+        ws.Cells(yrRow, 8).Formula = "=IF($G$" & yrTotRow & ">0,G" & yrRow & "/$G$" & yrTotRow & ",0)": ws.Cells(yrRow, 8).NumberFormat = "0.0%"
+        ApplyBorder ws.Cells(yrRow, 6): ApplyBorder ws.Cells(yrRow, 7): ApplyBorder ws.Cells(yrRow, 8)
+        yrRow = yrRow + 1
+    Next yr
+
+    ws.Cells(yrTotRow, 6).Value = "Total Forecast"
+    ws.Cells(yrTotRow, 7).Formula = "=SUM(G6:G" & (yrTotRow - 1) & ")": ws.Cells(yrTotRow, 7).NumberFormat = "#,##0.0"
+    ws.Cells(yrTotRow, 8).Formula = "=SUM(H6:H" & (yrTotRow - 1) & ")": ws.Cells(yrTotRow, 8).NumberFormat = "0.0%"
+    For i = 6 To 8: StyleTotalCell ws.Cells(yrTotRow, i): Next i
+
+    ws.Columns(1).ColumnWidth = 3: ws.Columns(2).ColumnWidth = 36: ws.Columns(3).ColumnWidth = 16
+    ws.Columns(4).ColumnWidth = 34: ws.Columns(5).ColumnWidth = 14: ws.Columns(6).ColumnWidth = 18
+    ws.Columns(7).ColumnWidth = 18: ws.Columns(8).ColumnWidth = 15
+End Sub
+
+' ==============================================================================
+' DYNAMIC WINDOW & STYLING HELPERS
+' ==============================================================================
+Private Function GetWinIdx(c As Long, actIdx() As Long, nActions As Long) As Long
+    Dim i As Long
+    GetWinIdx = 1
+    For i = 1 To nActions
+        If c >= actIdx(i) Then GetWinIdx = i + 1
+    Next i
+End Function
+
+Private Function GetWinShortLabel(w As Long, nActions As Long, actDts() As Date) As String
+    If nActions = 0 Then
+        GetWinShortLabel = "All Cohorts"
+    ElseIf w = 1 Then
+        GetWinShortLabel = "Pre-Action 1"
+    Else
+        GetWinShortLabel = "Action " & (w - 1) & " (" & Format(actDts(w - 1), "mmm-yy") & ")"
+    End If
+End Function
+
+Private Function GetWinFullLabel(w As Long, nActions As Long, startDt As Date, cStart As Long, cEnd As Long, actDts() As Date) As String
+    Dim rngTxt As String
+    rngTxt = Format(DateAdd("m", cStart, startDt), "mmm-yy") & "-" & Format(DateAdd("m", cEnd, startDt), "mmm-yy")
+    If nActions = 0 Then
+        GetWinFullLabel = "All Cohorts (" & rngTxt & ")"
+    ElseIf w = 1 Then
+        GetWinFullLabel = "Pre-Action 1 (" & rngTxt & ")"
+    Else
+        GetWinFullLabel = "Action " & (w - 1) & " (" & rngTxt & ")"
+    End If
+End Function
+
+Private Function GetWinColor(w As Long) As Long
+    Dim pal As Variant
+    pal = Array(RGB(254, 243, 199), RGB(224, 242, 254), RGB(220, 252, 231), _
+                RGB(243, 232, 255), RGB(255, 228, 230), RGB(254, 249, 195))
+    GetWinColor = pal((w - 1) Mod (UBound(pal) + 1))
+End Function
+
+Private Function SheetExists(sName As String) As Boolean
+    Dim ws As Worksheet
+    On Error Resume Next
+    Set ws = ThisWorkbook.Worksheets(sName)
+    SheetExists = Not ws Is Nothing
+    On Error GoTo 0
+End Function
+
+Private Function ColLtr(colNum As Long) As String
+    ColLtr = Split(Cells(1, colNum).Address, "$")(1)
+End Function
+
+Private Sub StyleBanner(ws As Worksheet, maxCol As Long, titleTxt As String, subTxt As String)
+    ws.Range(ws.Cells(1, 1), ws.Cells(1, maxCol)).Merge
+    ws.Range(ws.Cells(2, 1), ws.Cells(2, maxCol)).Merge
+    With ws.Cells(1, 1)
+        .Value = titleTxt: .Font.Size = 13: .Font.Bold = True: .Font.Color = RGB(255, 255, 255)
+        .Interior.Color = RGB(30, 58, 95): .IndentLevel = 1: .VerticalAlignment = xlCenter
+    End With
+    With ws.Cells(2, 1)
+        .Value = subTxt: .Font.Size = 9.5: .Font.Italic = True: .Font.Color = RGB(226, 232, 240)
+        .Interior.Color = RGB(44, 82, 130): .IndentLevel = 1: .VerticalAlignment = xlCenter
+    End With
+    ws.Rows(1).RowHeight = 26: ws.Rows(2).RowHeight = 19
+End Sub
+
+Private Sub StyleHeader(rng As Range)
+    With rng
+        .Font.Bold = True: .Font.Color = RGB(255, 255, 255)
+        .Interior.Color = RGB(51, 78, 104)
+        .HorizontalAlignment = xlCenter: .VerticalAlignment = xlCenter: .WrapText = True
+    End With
+    ApplyBorder rng
+End Sub
+
+Private Sub StyleSection(rng As Range)
+    With rng
+        .Font.Bold = True: .Font.Size = 10.5: .Font.Color = RGB(30, 58, 95)
+        .Interior.Color = RGB(220, 230, 241): .VerticalAlignment = xlCenter
+    End With
+    rng.Borders(xlEdgeBottom).LineStyle = xlContinuous
+    rng.Borders(xlEdgeBottom).Weight = xlMedium
+    rng.Borders(xlEdgeBottom).Color = RGB(30, 58, 95)
+End Sub
+
+Private Sub StyleTotalCell(rng As Range)
+    With rng
+        .Font.Bold = True: .Font.Color = RGB(30, 58, 95)
+        .Interior.Color = RGB(226, 232, 240)
+    End With
+    ApplyBorder rng
+    rng.Borders(xlEdgeBottom).LineStyle = xlDouble
+    rng.Borders(xlEdgeBottom).Color = RGB(30, 58, 95)
+End Sub
+
+Private Sub ApplyBorder(rng As Range)
+    Dim b As Variant
+    For Each b In Array(xlEdgeLeft, xlEdgeRight, xlEdgeTop, xlEdgeBottom)
+        rng.Borders(b).LineStyle = xlContinuous
+        rng.Borders(b).Weight = xlThin
+        rng.Borders(b).Color = RGB(203, 213, 225)
+    Next b
+End Sub
+
+Private Sub FreezeAt(ws As Worksheet, cellAddr As String)
+    ws.Activate
+    ws.Range(cellAddr).Select
+    ActiveWindow.FreezePanes = True
+End Sub
+
